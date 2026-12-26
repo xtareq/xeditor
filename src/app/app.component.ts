@@ -1,20 +1,19 @@
 import {
-  Component, signal, computed, ElementRef, inject, OnInit, OnDestroy,
-  AfterViewInit, ViewChild, HostListener
+  Component, signal, computed, ElementRef, inject, OnInit, OnDestroy, HostListener, viewChild,
+  Injector, afterNextRender
 } from '@angular/core';
-import { CommonModule } from '@angular/common';
-import { FormsModule } from '@angular/forms';
-import { RouterLink } from '@angular/router';
 import { TitlebarComponent } from './titlebar';
 import { SettingsModalComponent, AppSettings, DEFAULT_SETTINGS } from './settings-modal.component';
 import { CloseConfirmModalComponent } from './close-confirm-modal.component';
+import { EditorComponent, TextRange } from './editor.component';
 import { invoke } from '@tauri-apps/api/core';
 import { save, open } from '@tauri-apps/plugin-dialog';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Store } from '@tauri-apps/plugin-store';
 import { open as OpenShell } from '@tauri-apps/plugin-shell';
 import { marked, Renderer } from 'marked';
-import hljs from 'highlight.js';
+import hljs from 'highlight.js/lib/common';
 
 interface JournalTab {
   id: string;
@@ -27,33 +26,41 @@ interface JournalTab {
   fileType: string;
   diskPath: string | null;
   fontSize: number;
+  /** Has edits not yet written to diskPath (or never saved to disk). */
+  dirty: boolean;
+  /** Line ending and byte order mark of the file on disk; content always uses \n. */
+  eol: '\n' | '\r\n';
+  bom: boolean;
 }
+
+interface FileData { content: string; bom: boolean; converted: boolean; }
+
+/** Documents above this length (in characters) are processed and autosaved less often. */
+const LARGE_DOC = 1_000_000;
+/** Above this length, a saved file's text is left out of the session and re-read from disk at startup. */
+const SESSION_TEXT_LIMIT = 100_000;
+/** Markdown blocks per preview chunk. */
+const PREVIEW_CHUNK = 40;
 
 @Component({
   selector: 'app-root',
   standalone: true,
-  imports: [CommonModule, FormsModule, RouterLink, TitlebarComponent, SettingsModalComponent, CloseConfirmModalComponent],
+  imports: [TitlebarComponent, EditorComponent, SettingsModalComponent, CloseConfirmModalComponent],
   templateUrl: "./app.component.html",
   styleUrl: "./app.component.css"
 })
-export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
-
-
+export class AppComponent implements OnInit, OnDestroy {
 
   tabs = signal<JournalTab[]>([]);
   activeTabId = signal<string | null>(null);
-  searchQuery = '';
-  searchFocused = signal(false);
-  saved = signal(true);
   charCount = signal(0);
   lineCount = signal(1);
-  sidebarCollapsed = signal(true);
-  colorPickerOpen = signal(false);
   activeColor = signal<string>('rgba(255,255,255,0.92)');
   editorMode = signal<'edit' | 'preview' | 'split'>('split'); // ← default split
-  renderedMd = signal('');
-  fontSize = signal<number>(14);
-  contextMenu = signal<{ x: number; y: number; visible: boolean }>({ x: 0, y: 0, visible: false });
+  previewChunks = signal<string[]>([]);
+  contextMenu = signal<{ x: number; y: number; editable: boolean; selected: string } | null>(null);
+  /** Short message shown in the status bar, e.g. a failed save. */
+  notice = signal<{ text: string; error: boolean } | null>(null);
   settingsOpen = signal(false);
   settings = signal<AppSettings>({ ...DEFAULT_SETTINGS });
   tabListDropdownOpen = signal(false);
@@ -74,51 +81,36 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
   replaceQuery = signal('');
   findMatchCase = signal(false);
   findWholeWord = signal(false);
-  findMatches = signal<{ start: number; end: number }[]>([]);
-  findCurrentIndex = signal(0);
+  findCount = signal(0);
+  /** Zero-based index of the selected match, or -1. */
+  findCurrentIndex = signal(-1);
 
-  private savedSelection: Range | null = null;
+  private editor = viewChild(EditorComponent);
   private store!: Store;
+  private sessionLoaded = false;
   private saveTimer: any;
+  private noticeTimer: any;
   private el = inject(ElementRef);
-  private viewReady = false;
-  private pendingActiveId: string | null = null;
+  private injector = inject(Injector);
 
-  themeColors = [
-    { label: 'White', value: 'rgba(255,255,255,0.92)' },
-    { label: 'Muted', value: 'rgba(255,255,255,0.50)' },
-    { label: 'Purple', value: '#c084fc' },
-    { label: 'Indigo', value: '#818cf8' },
-    { label: 'Blue', value: '#93c5fd' },
-    { label: 'Cyan', value: '#67e8f9' },
-    { label: 'Green', value: '#86efac' },
-    { label: 'Amber', value: '#fde68a' },
-  ];
-
-  paletteColors = [
-    { label: 'Red', value: '#fca5a5' },
-    { label: 'Orange', value: '#fdba74' },
-    { label: 'Yellow', value: '#fef08a' },
-    { label: 'Lime', value: '#bef264' },
-    { label: 'Teal', value: '#5eead4' },
-    { label: 'Sky', value: '#7dd3fc' },
-    { label: 'Violet', value: '#a78bfa' },
-    { label: 'Pink', value: '#f9a8d4' },
-  ];
-
-  textColor = this.paletteColors[1].value;
+  /** Run once the pending state changes are in the DOM. Angular batches renders, so setTimeout can be too early. */
+  private afterRender(fn: () => void) { afterNextRender(fn, { injector: this.injector }); }
 
   // ── Computed ──────────────────────────────────────────────────────────────
 
   activeTab = computed(() => this.tabs().find(t => t.id === this.activeTabId()) ?? null);
-  pinnedTabs = computed(() => this.tabs().filter(t => t.pinned));
-  filteredTabs = computed(() => {
-    const q = this.searchQuery.toLowerCase().trim();
-    return this.tabs().filter(t => !t.pinned).filter(t =>
-      !q || t.title.toLowerCase().includes(q) || t.content.toLowerCase().includes(q)
-    );
+  fontSize = computed(() => this.activeTab()?.fontSize ?? 14);
+  isMarkdown = computed(() => this.isMdFile(this.activeTab()?.fileType ?? ''));
+  showEditor = computed(() => !this.isMarkdown() || this.editorMode() !== 'preview');
+  showPreview = computed(() => this.isMarkdown() && this.editorMode() !== 'edit');
+  editorDoc = computed(() => {
+    const tab = this.activeTab()!;
+    return {
+      id: tab.id,
+      content: tab.content,
+      placeholder: this.isMdFile(tab.fileType) ? 'Write markdown…' : 'Start writing…',
+    };
   });
-  totalWords = computed(() => this.tabs().reduce((sum, t) => sum + t.wordCount, 0));
   // Pinned tabs first, then unpinned — for the top tab bar
   orderedTabs = computed(() => [
     ...this.tabs().filter(t => t.pinned),
@@ -128,10 +120,11 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
   // ── Lifecycle ─────────────────────────────────────────────────────────────
 
   async ngOnInit() {
-    this.store = await Store.load('journal.json', { defaults: {}, autoSave: true });
-    await this.loadFromStorage();
-    await this.loadSettings();
     this.setupMarked();
+    this.registerCloseHandler();
+    this.store = await Store.load('journal.json', { defaults: {}, autoSave: true });
+    await this.loadSettings();
+    await this.loadFromStorage();
     this.registerFileOpenListener();
     await this.checkPendingFile();
   }
@@ -139,23 +132,22 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
   private async checkPendingFile() {
     try {
       const path = await invoke<string | null>('get_pending_file');
-      console.log('checkPendingFile result:', path);
       if (path) await this.openFileFromPath(path);
     } catch (e) {
       console.error('checkPendingFile error:', e);
     }
   }
 
-  ngAfterViewInit() {
-    this.viewReady = true;
-    // If loadFromStorage resolved before the view was ready, activate now.
-    if (this.pendingActiveId) {
-      this.setActive(this.pendingActiveId);
-      this.pendingActiveId = null;
-    }
+  /** Write the session to app storage before the window goes away, so no recent edit is lost. */
+  private async registerCloseHandler() {
+    await getCurrentWindow().onCloseRequested(async () => {
+      if (!this.sessionLoaded) return;
+      await this.saveToStorage();
+      await this.store.save().catch(e => console.error('store save error:', e));
+    });
   }
 
-  ngOnDestroy() { clearTimeout(this.saveTimer); }
+  ngOnDestroy() { this.flushPendingEdit(); clearTimeout(this.saveTimer); }
 
   // ── File open listener (CLI arg / single instance passthrough) ────────────
 
@@ -164,19 +156,11 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
       const path = event.payload;
       if (!path) return;
 
-      const existing = this.tabs().find(t => t.diskPath === path);
-      if (existing) {
-        this.setActive(existing.id);
-        return;
-      }
-
       await this.openFileFromPath(path);
     });
   }
 
   // ── Tab management ────────────────────────────────────────────────────────
-
-  toggleSidebar() { this.sidebarCollapsed.update(v => !v); }
 
   toggleTabListDropdown() { this.tabListDropdownOpen.update(v => !v); this.newFileMenuOpen.set(false); }
   closeTabListDropdown() { this.tabListDropdownOpen.set(false); }
@@ -185,77 +169,61 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
 
   newTabOfType(type: 'txt' | 'md') {
     this.newFileMenuOpen.set(false);
-    if (type === 'md') { this.newMarkdownTab(); } else { this.newTab(); }
+    this.newTab(type);
   }
 
   setEditorMode(mode: 'edit' | 'preview' | 'split') {
+    this.flushPendingEdit();
+    if (mode === 'preview') this.closeFindReplace();
     this.editorMode.set(mode);
-    if (mode === 'preview') {
-      this.renderMarkdown();
-    } else {
-      // Switching back to edit or split — the editor pane re-appears in the DOM,
-      // so we must repopulate it. setTimeout lets Angular render the pane first.
-      setTimeout(() => {
-        this.syncEditorContent();
-        if (mode === 'split') this.renderMarkdown();
-      }, 0);
-    }
+    this.renderMarkdown();
+    if (mode !== 'preview') this.afterRender(() => this.editor()?.focus());
   }
 
-  newTab() {
-    const tab: JournalTab = {
+  private createTab(fields: Partial<JournalTab>): JournalTab {
+    return {
       id: crypto.randomUUID(), title: '', content: '',
       createdAt: new Date(), updatedAt: new Date(), wordCount: 0, pinned: false,
-      fileType: 'txt',
-      diskPath: null,
-      fontSize: 14,
+      fileType: 'txt', diskPath: null, fontSize: this.settings().fontSize,
+      dirty: false, eol: '\n', bom: false,
+      ...fields,
     };
-    this.tabs.update(t => [...t, tab]);
-    this.setActive(tab.id);
   }
 
-  newMarkdownTab() {
-    const tab: JournalTab = {
-      id: crypto.randomUUID(), title: '', content: '',
-      createdAt: new Date(), updatedAt: new Date(), wordCount: 0, pinned: false,
-      fileType: 'md',
-      diskPath: null,
-      fontSize: 14,
-    };
+  newTab(fileType: 'txt' | 'md' = 'txt') {
+    const tab = this.createTab({ fileType });
     this.tabs.update(t => [...t, tab]);
+    if (fileType === 'md' && this.editorMode() === 'preview') this.editorMode.set('split');
     this.setActive(tab.id);
   }
-
 
   setActive(id: string) {
+    this.flushPendingEdit();
+    if (this.activeTabId() !== id) this.closeFindReplace();
     this.activeTabId.set(id);
-    const tab = this.tabs().find(t => t.id === id);
-    this.fontSize.set(tab?.fontSize ?? 14);
-
-    // For non-MD files, force edit mode so syncEditorContent never
-    // hits the early-return preview branch and skips rendering content.
-    if (tab && !this.isMdFile(tab.fileType)) {
-      this.editorMode.set('edit');
-    }
-
-    // Do NOT touch the editor DOM here — Angular hasn't re-rendered yet
-    // and getEditorEl() still points at the previous tab's element.
-    // All style + content application happens inside syncEditorContent()
-    // after the setTimeout lets the view update first.
-
-    if (this.isMdFile(tab?.fileType ?? '') && this.editorMode() !== 'edit') {
-      setTimeout(() => { this.syncEditorContent(); this.renderMarkdown(); }, 0);
-    } else {
-      setTimeout(() => this.syncEditorContent(), 0);
-    }
-    setTimeout(() => {
-      const tabEl = this.el.nativeElement.querySelector(`.tabbar-tab[data-id="${id}"]`);
-      tabEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
-    }, 0);
+    const tab = this.activeTab();
+    if (!tab) return;
+    this.updateStats(tab.content);
+    this.renderMarkdown();
+    this.afterRender(() => {
+      const tabEl = this.el.nativeElement.querySelector(`.tab[data-id="${id}"]`);
+      tabEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      const preview = this.el.nativeElement.querySelector('.preview-pane');
+      if (preview) preview.scrollTop = 0;
+    });
   }
 
-  closeTab(id: string, e: Event) {
-    e.stopPropagation();
+  /** Move to the next (1) or previous (-1) tab, wrapping around. */
+  private cycleTab(step: number) {
+    const tabs = this.orderedTabs();
+    if (tabs.length < 2) return;
+    const i = tabs.findIndex(t => t.id === this.activeTabId());
+    this.setActive(tabs[(i + step + tabs.length) % tabs.length].id);
+  }
+
+  closeTab(id: string, e?: Event) {
+    e?.stopPropagation();
+    this.flushPendingEdit();
     const tab = this.tabs().find(t => t.id === id);
     if (!tab) return;
 
@@ -265,11 +233,8 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
       return;
     }
 
-    // Case 2: file exists on disk AND no pending unsaved changes — close silently
-    // (saved signal only tracks the active tab, so compare updatedAt as fallback)
-    const isActiveTab = this.activeTabId() === id;
-    const alreadySaved = tab.diskPath && (isActiveTab ? this.saved() : true);
-    if (alreadySaved) {
+    // Case 2: file exists on disk AND no unsaved changes — close silently
+    if (tab.diskPath && !tab.dirty) {
       this.doCloseTab(id);
       return;
     }
@@ -289,16 +254,8 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
     const c = this.closeConfirm();
     if (!c) return;
     this.closeConfirm.set(null);
-    // Switch to the tab so saveToDisk works on the right tab
-    const prevActive = this.activeTabId();
-    this.activeTabId.set(c.tabId);
-    await this.saveToDisk();
-    this.doCloseTab(c.tabId);
-    // Restore active if a different tab was active before
-    if (prevActive && prevActive !== c.tabId) {
-      const stillExists = this.tabs().find(t => t.id === prevActive);
-      if (stillExists) setTimeout(() => this.setActive(prevActive), 0);
-    }
+    // Keep the tab open if the save was cancelled or failed.
+    if (await this.saveToDisk(c.tabId)) this.doCloseTab(c.tabId);
   }
 
   confirmDiscardAndClose() {
@@ -313,13 +270,16 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private doCloseTab(id: string) {
-    const remaining = this.tabs().filter(t => t.id !== id);
-    this.tabs.set(remaining);
+    const index = this.orderedTabs().findIndex(t => t.id === id);
+    this.tabs.update(tabs => tabs.filter(t => t.id !== id));
     if (this.activeTabId() === id) {
-      const nextId = remaining[0]?.id ?? null;
-      this.activeTabId.set(nextId);
-      if (nextId) setTimeout(() => this.setActive(nextId), 0);
+      const remaining = this.orderedTabs();
+      const next = remaining[Math.min(index, remaining.length - 1)];
+      if (next) this.setActive(next.id);
+      else { this.closeFindReplace(); this.activeTabId.set(null); }
     }
+    // After the editor has switched documents, so it doesn't re-save the closed one.
+    this.afterRender(() => this.editor()?.forget(id));
     this.saveToStorage();
   }
 
@@ -333,239 +293,111 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
   // ── Font size ─────────────────────────────────────────────────────────────
 
   applyFontSize(delta: number) {
-    const newSize = Math.min(48, Math.max(10, this.fontSize() + delta));
-    this.fontSize.set(newSize);
     const id = this.activeTabId();
     if (!id) return;
+    const newSize = Math.min(48, Math.max(10, this.fontSize() + delta));
     this.tabs.update(tabs => tabs.map(t => t.id === id ? { ...t, fontSize: newSize } : t));
-    const editor = this.getEditorEl();
-    if (editor) editor.style.fontSize = `${newSize}px`;
     this.scheduleSave();
-  }
-
-  // ── Monaco ────────────────────────────────────────────────────────────────
-
-  getMonacoLanguage(ext: string): string {
-    const map: Record<string, string> = {
-      js: 'javascript', ts: 'typescript', json: 'json',
-      html: 'html', css: 'css', scss: 'scss',
-      rs: 'rust', py: 'python', java: 'java',
-      c: 'c', cpp: 'cpp', h: 'cpp',
-      xml: 'xml', svg: 'xml', yaml: 'yaml', yml: 'yaml',
-      toml: 'ini', sh: 'shell', md: 'markdown',
-      sql: 'sql', cs: 'csharp', go: 'go', rb: 'ruby',
-      php: 'php', swift: 'swift', kt: 'kotlin',
-      ini: 'ini', env: 'plaintext', log: 'plaintext',
-    };
-    return map[ext] ?? 'plaintext';
-  }
-
-  buildMonacoOptions(tab: JournalTab): object {
-    return {
-      language: this.getMonacoLanguage(tab.fileType),
-      theme: 'vs-dark',
-      fontSize: tab.fontSize ?? 14,
-      fontFamily: 'JetBrains Mono, Fira Code, monospace',
-      fontLigatures: true,
-      minimap: { enabled: false },
-      scrollBeyondLastLine: false,
-      wordWrap: 'on',
-      automaticLayout: true,
-      lineNumbers: 'on',
-      renderLineHighlight: 'line',
-      tabSize: 2,
-      insertSpaces: true,
-      contextmenu: false,
-      scrollbar: { verticalScrollbarSize: 4, horizontalScrollbarSize: 4 },
-      padding: { top: 16, bottom: 16 },
-    };
-  }
-
-  // ── Color picker ──────────────────────────────────────────────────────────
-
-  openColorPicker() {
-    const sel = window.getSelection();
-    if (sel && sel.rangeCount > 0) {
-      this.savedSelection = sel.getRangeAt(0).cloneRange();
-    }
-    this.colorPickerOpen.update(v => !v);
-  }
-
-  applyColor(color: string) {
-    this.activeColor.set(color);
-    this.colorPickerOpen.set(false);
-
-    const editor = this.getEditorEl();
-    if (!editor) return;
-
-    if (this.savedSelection) {
-      const sel = window.getSelection();
-      sel?.removeAllRanges();
-      sel?.addRange(this.savedSelection);
-      this.savedSelection = null;
-    }
-
-    const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
-      editor.focus();
-      return;
-    }
-
-    const range = sel.getRangeAt(0);
-    const selectedContent = range.extractContents();
-    const span = document.createElement('span');
-    span.style.color = color;
-    span.appendChild(selectedContent);
-    range.insertNode(span);
-
-    range.setStartAfter(span);
-    range.setEndAfter(span);
-    sel.removeAllRanges();
-    sel.addRange(range);
-
-    editor.focus();
-    editor.dispatchEvent(new Event('input', { bubbles: true }));
-  }
-
-  resetColor() {
-    this.activeColor.set('rgba(255,255,255,0.92)');
-    this.colorPickerOpen.set(false);
-
-    const editor = this.getEditorEl();
-    if (!editor) return;
-
-    if (this.savedSelection) {
-      const sel = window.getSelection();
-      sel?.removeAllRanges();
-      sel?.addRange(this.savedSelection);
-      this.savedSelection = null;
-    }
-
-    const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
-      editor.focus();
-      return;
-    }
-
-    const range = sel.getRangeAt(0);
-    const selectedContent = range.extractContents();
-
-    const strip = (node: Node): Node => {
-      if (node.nodeType === Node.ELEMENT_NODE) {
-        const el = node as HTMLElement;
-        el.style.color = '';
-        if (el.tagName === 'SPAN' && !el.style.cssText && !el.className) {
-          const frag = document.createDocumentFragment();
-          Array.from(el.childNodes).forEach(child => frag.appendChild(strip(child)));
-          return frag;
-        }
-        Array.from(el.childNodes).forEach(child => { el.replaceChild(strip(child), child); });
-      }
-      return node;
-    };
-
-    const cleaned = strip(selectedContent);
-    range.insertNode(cleaned);
-    editor.focus();
-    editor.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
   // ── Context menu ──────────────────────────────────────────────────────────
 
   showContextMenu(e: MouseEvent) {
     e.preventDefault();
-    this.contextMenu.set({ x: e.clientX, y: e.clientY, visible: true });
+    const editable = !(e.target as HTMLElement).closest('.preview-pane');
+    const selected = editable
+      ? this.editor()?.selectedText() ?? ''
+      : window.getSelection()?.toString() ?? '';
+    this.contextMenu.set({
+      // Keep the whole menu inside the window
+      x: Math.max(4, Math.min(e.clientX, window.innerWidth - 196)),
+      y: Math.max(4, Math.min(e.clientY, window.innerHeight - 230)),
+      editable, selected,
+    });
   }
 
-  hideContextMenu() {
-    this.contextMenu.update(m => ({ ...m, visible: false }));
-  }
+  hideContextMenu() { this.contextMenu.set(null); }
 
   async ctxCopy() {
-    const sel = window.getSelection()?.toString();
-    if (sel) await navigator.clipboard.writeText(sel);
+    const text = this.contextMenu()?.selected;
     this.hideContextMenu();
+    if (text) await navigator.clipboard.writeText(text);
   }
 
   async ctxCut() {
-    const sel = window.getSelection()?.toString();
-    if (sel) {
-      await navigator.clipboard.writeText(sel);
-      document.execCommand('delete');
-    }
+    const text = this.contextMenu()?.selected;
     this.hideContextMenu();
+    if (!text) return;
+    await navigator.clipboard.writeText(text);
+    this.editor()?.insert('');
   }
 
   async ctxPaste() {
-    const text = await navigator.clipboard.readText();
-    document.execCommand('insertText', false, text);
     this.hideContextMenu();
-  }
-
-  ctxSelectAll() {
-    const editor = this.getEditorEl();
-    if (editor) {
-      const range = document.createRange();
-      range.selectNodeContents(editor);
-      const sel = window.getSelection();
-      sel?.removeAllRanges();
-      sel?.addRange(range);
+    try {
+      this.editor()?.insert(await navigator.clipboard.readText());
+    } catch {
+      this.showNotice('Clipboard access was blocked. Use Ctrl+V instead.', true);
     }
-    this.hideContextMenu();
   }
 
-  ctxUndo() { document.execCommand('undo'); this.hideContextMenu(); }
-  ctxRedo() { document.execCommand('redo'); this.hideContextMenu(); }
+  ctxSelectAll() { this.hideContextMenu(); this.editor()?.selectAll(); }
+  ctxUndo() { this.hideContextMenu(); this.editor()?.undo(); }
+  ctxRedo() { this.hideContextMenu(); this.editor()?.redo(); }
 
-  hasSelection(): boolean {
-    return (window.getSelection()?.toString().length ?? 0) > 0;
-  }
+  // ── File I/O ──────────────────────────────────────────────────────────────
 
-  // ── File I/O 
-  async saveToDisk() {
-    const tab = this.activeTab();
-    if (!tab) return;
-
-    const content = tab.content;
-
-    if (tab.diskPath) {
-      try {
-        await invoke('save_file', { path: tab.diskPath, content });
-        this.saved.set(true);
-      } catch (err) {
-        console.error('Save failed:', err);
-      }
-      return;
-    }
+  /** Save a tab to its file, asking for a path the first time. Returns false if nothing was written. */
+  async saveToDisk(id = this.activeTabId()): Promise<boolean> {
+    this.flushPendingEdit();
+    const tab = this.tabs().find(t => t.id === id);
+    if (!tab) return false;
 
     try {
-      const path = await save({
+      const path = tab.diskPath ?? await save({
         defaultPath: `${tab.title || 'untitled'}.${tab.fileType}`,
-        filters: [{
-          name: tab.fileType === 'md' ? 'Markdown' : 'Text',
-          extensions: [tab.fileType]
-        }]
+        filters: [
+          { name: this.isMdFile(tab.fileType) ? 'Markdown' : 'Text', extensions: [tab.fileType] },
+          { name: 'All Files', extensions: ['*'] },
+        ],
       });
+      if (!path) return false;
 
-      if (!path) return;
+      const content = tab.eol === '\n' ? tab.content : tab.content.replace(/\n/g, tab.eol);
+      await invoke('save_file', { path, content, bom: tab.bom });
 
-      await invoke('save_file', { path, content });
-
-      this.tabs.update(tabs => tabs.map(t =>
-        t.id === tab.id ? { ...t, diskPath: path } : t
-      ));
+      this.flushPendingEdit();
+      this.tabs.update(tabs => tabs.map(t => t.id === tab.id ? {
+        ...t,
+        diskPath: path,
+        ...(tab.diskPath ? {} : this.splitFileName(path)),
+        // Still dirty if the user kept typing while the file was being written
+        dirty: t.content !== tab.content,
+      } : t));
+      this.renderMarkdown();
+      this.showNotice('Saved');
       await this.saveToStorage();
-      this.saved.set(true);
+      return true;
     } catch (err) {
-      console.error('Save As failed:', err);
+      console.error('Save failed:', err);
+      this.showNotice(`Could not save: ${err}`, true);
+      return false;
     }
+  }
+
+  private splitFileName(path: string): { title: string; fileType: string } {
+    const name = path.split(/[\\/]/).pop() || 'untitled';
+    const dot = name.lastIndexOf('.');
+    return dot > 0
+      ? { title: name.slice(0, dot), fileType: name.slice(dot + 1).toLowerCase() }
+      : { title: name, fileType: 'txt' };
   }
 
   async openFile() {
     try {
       const path = await open({
         filters: [
-          { name: 'All Editable Files', extensions: ['txt', 'md', 'json', 'yaml', 'yml', 'toml', 'csv', 'html', 'css', 'js', 'ts', 'rs', 'py', 'java', 'c', 'cpp', 'h', 'xml', 'svg', 'sh', 'env', 'ini', 'log'] },
+          { name: 'All Editable Files', extensions: ['txt', 'md', 'markdown', 'json', 'yaml', 'yml', 'toml', 'csv', 'html', 'css', 'js', 'ts', 'rs', 'py', 'java', 'c', 'cpp', 'h', 'xml', 'svg', 'sh', 'env', 'ini', 'log'] },
           { name: 'All Files', extensions: ['*'] }
         ]
       }) as string | null;
@@ -579,41 +411,40 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
 
   // Shared open logic used by both openFile() and registerFileOpenListener()
   private async openFileFromPath(path: string) {
+    const existing = this.tabs().find(t => t.diskPath === path);
+    if (existing) { this.setActive(existing.id); return; }
     try {
-      const content: string = await invoke('read_file', { path });
-      const fileName = path.split('/').pop()?.split('\\').pop() ?? 'untitled';
-      const ext = fileName.includes('.') ? fileName.split('.').pop()!.toLowerCase() : 'txt';
-      const title = fileName.replace(new RegExp(`\\.${ext}$`, 'i'), '');
-
-      const tab: JournalTab = {
-        id: crypto.randomUUID(),
-        title,
-        content: content,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-        wordCount: this.countWords(content),
-        pinned: false,
-        fileType: ext,
-        diskPath: path,
-        fontSize: 14,
-      };
+      const file = await invoke<FileData>('read_file', { path });
+      const { title, fileType } = this.splitFileName(path);
+      const tab = this.createTab({ title, fileType, ...this.fromFile(file, path) });
 
       this.tabs.update(t => [tab, ...t]);
-
-      // Set appropriate mode before setActive so syncEditorContent uses the right branch
-      if (this.isMdFile(ext)) {
-        this.editorMode.set('split'); // ← default split for MD files
-        this.setActive(tab.id);
-        setTimeout(() => this.renderMarkdown(), 50);
-      } else {
-        this.editorMode.set('edit'); // ← always edit for non-MD
-        this.setActive(tab.id);
-      }
-
+      if (this.isMdFile(fileType)) this.editorMode.set('split');
+      this.setActive(tab.id);
+      if (file.converted) this.showNotice('Not a UTF-8 file: opened as a copy. The original is unchanged.', true);
       await this.saveToStorage();
     } catch (err) {
       console.error('Failed to open file:', err);
+      this.showNotice(`Could not open file: ${err}`, true);
     }
+  }
+
+  /** Tab fields that come from a file's contents. */
+  private fromFile(file: FileData, path: string): Partial<JournalTab> {
+    const content = this.normalizeEol(file.content);
+    return {
+      content,
+      wordCount: this.countWords(content),
+      // A file in another encoding opens as an unsaved copy, so Ctrl+S can't damage the original
+      diskPath: file.converted ? null : path,
+      dirty: file.converted,
+      eol: file.content.includes('\r\n') ? '\r\n' : '\n',
+      bom: file.bom,
+    };
+  }
+
+  private normalizeEol(text: string): string {
+    return text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text;
   }
 
   isMdFile(ext: string): boolean {
@@ -621,38 +452,6 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   // ── Editor ────────────────────────────────────────────────────────────────
-
-  private getEditorEl(): HTMLElement | null {
-    return this.el.nativeElement.querySelector('.editor-content');
-  }
-
-  syncEditorContent() {
-    const tab = this.activeTab();
-
-    // Only bail early for preview if this is actually an MD file
-    if (this.editorMode() === 'preview') {
-      if (tab && this.isMdFile(tab.fileType)) {
-        this.renderMarkdown();
-        return;
-      }
-      // Non-MD file — fall through and render content normally
-    }
-
-    const editor = this.getEditorEl();
-
-    if (editor && tab) {
-      // Single code path — all files treated as plain text, no HTML/rich-text ever.
-      editor.style.whiteSpace = 'pre-wrap';
-      editor.style.fontFamily = this.isMdFile(tab.fileType) ? 'monospace' : 'inherit';
-      editor.style.fontSize = `${tab.fontSize ?? 14}px`;
-      editor.innerText = tab.content;
-      this.updateStats(tab.content);
-
-      if (this.isMdFile(tab.fileType) && this.editorMode() !== 'edit') {
-        setTimeout(() => this.renderMarkdown(), 0);
-      }
-    }
-  }
 
   onPreviewClick(e: MouseEvent) {
     const target = (e.target as HTMLElement).closest('a');
@@ -665,34 +464,45 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
     e.stopPropagation();
 
     if (href.startsWith('http://') || href.startsWith('https://')) {
-      OpenShell(href);
+      OpenShell(href).catch(err => this.showNotice(`Could not open link: ${err}`, true));
     }
   }
 
-  onContentChange(e: Event) {
-    const editor = e.target as HTMLElement;
-    const tab = this.activeTab();
-    const content = editor.innerText || '';
-    const text = content;
+  // Copying the text out, counting words and rendering markdown all scale with document
+  // size, so they are debounced instead of running on every keystroke.
+  private pendingEditId: string | null = null;
+  private editTimer: any;
 
-    this.updateStats(text);
-    this.saved.set(false);
-
+  onEdited() {
     const id = this.activeTabId();
-    if (!id) return;
+    const editor = this.editor();
+    if (!id || !editor) return;
+    this.pendingEditId = id;
+    if (!this.activeTab()?.dirty) {
+      this.tabs.update(tabs => tabs.map(t => t.id === id ? { ...t, dirty: true } : t));
+    }
+    const length = editor.length();
+    const delay = length > LARGE_DOC || (this.showPreview() && length > 50_000) ? 600 : 200;
+    clearTimeout(this.editTimer);
+    this.editTimer = setTimeout(() => this.flushPendingEdit(), delay);
+  }
 
+  /** Commit debounced editor content into the tab state. Call before reading tab.content. */
+  private flushPendingEdit() {
+    clearTimeout(this.editTimer);
+    const id = this.pendingEditId;
+    const editor = this.editor();
+    if (!id || !editor) return;
+    this.pendingEditId = null;
+
+    const content = editor.text();
     this.tabs.update(tabs => tabs.map(t =>
-      t.id === id ? { ...t, content, wordCount: this.countWords(text), updatedAt: new Date() } : t
+      t.id === id ? { ...t, content, wordCount: this.countWords(content), updatedAt: new Date(), dirty: true } : t
     ));
-
-    if (this.isMdFile(tab?.fileType ?? '') && this.editorMode() !== 'edit') {
-      this.renderMarkdown();
-    }
-
-    clearTimeout(this.saveTimer);
-    if (this.settings().autosave) {
-      this.saveTimer = setTimeout(() => { this.saveToStorage(); this.saved.set(true); }, this.settings().autosaveDelay);
-    }
+    this.updateStats(content);
+    this.renderMarkdown();
+    if (this.findReplaceOpen()) this.refreshFindCount();
+    this.scheduleSave();
   }
 
   updateTitle(title: string) {
@@ -702,155 +512,212 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
     this.scheduleSave();
   }
 
-  format(command: string, value?: string) {
-    document.execCommand(command, false, value);
-    this.getEditorEl()?.focus();
-  }
-
-  onKeyDown(e: KeyboardEvent) {
-    if (e.key === 'Tab') { e.preventDefault(); document.execCommand('insertText', false, '    '); }
-    if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); this.saveToDisk(); }
-    if ((e.ctrlKey || e.metaKey) && e.key === 'f') { e.preventDefault(); this.openFindReplace(false); }
-    if ((e.ctrlKey || e.metaKey) && e.key === 'h') { e.preventDefault(); this.openFindReplace(true); }
-    if (e.key === 'Escape') { this.closeFindReplace(); }
-    if ((e.ctrlKey || e.metaKey) && e.key === 'g') { e.preventDefault(); this.findNext(); }
-  }
-
   @HostListener('document:keydown', ['$event'])
   onGlobalKeyDown(e: KeyboardEvent) {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'f') { e.preventDefault(); this.openFindReplace(false); }
-    if ((e.ctrlKey || e.metaKey) && e.key === 'h') { e.preventDefault(); this.openFindReplace(true); }
-    if (e.key === 'Escape' && this.findReplaceOpen()) { e.preventDefault(); this.closeFindReplace(); }
+    if (this.closeConfirm() || this.settingsOpen()) return;
+    if (e.key === 'Escape') {
+      if (this.contextMenu()) this.hideContextMenu();
+      else if (this.findReplaceOpen()) this.closeFindReplace();
+      return;
+    }
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+
+    const actions: Record<string, () => unknown> = {
+      s: () => this.saveToDisk(),
+      o: () => this.openFile(),
+      n: () => this.newTab(),
+      w: () => { const id = this.activeTabId(); if (id) this.closeTab(id); },
+      f: () => this.openFindReplace(false),
+      h: () => this.openFindReplace(true),
+      g: () => e.shiftKey ? this.findPrev() : this.findNext(),
+      tab: () => this.cycleTab(e.shiftKey ? -1 : 1),
+      '=': () => this.applyFontSize(1),
+      '+': () => this.applyFontSize(1),
+      '-': () => this.applyFontSize(-1),
+    };
+    const action = actions[e.key.toLowerCase()];
+    if (action) { e.preventDefault(); action(); }
   }
 
   @HostListener('document:click', ['$event'])
   onDocClick(e: MouseEvent) {
-    if (!(e.target as HTMLElement).closest('.color-picker-wrap')) {
-      this.colorPickerOpen.set(false);
-    }
-    if (!(e.target as HTMLElement).closest('.ctx-menu')) {
-      this.hideContextMenu();
-    }
+    const target = e.target as HTMLElement;
+    if (!target.closest('.ctx-menu')) this.hideContextMenu();
+    if (!target.closest('.dropdown-wrap')) { this.closeTabListDropdown(); this.closeNewFileMenu(); }
   }
 
   @HostListener('document:contextmenu', ['$event'])
   onDocRightClick(e: MouseEvent) {
-    if ((e.target as HTMLElement).closest('.editor-area')) {
+    if ((e.target as HTMLElement).closest('.editor-body') && !(e.target as HTMLElement).closest('.find-bar')) {
       this.showContextMenu(e);
     }
   }
 
   // ── Markdown renderer ─────────────────────────────────────────────────────
 
-  // No CDN / no network calls — marked and highlight.js are npm dependencies.
-  // Run: npm install marked highlight.js
   private setupMarked() {
     const renderer = new Renderer();
     renderer.code = ({ text, lang }: { text: string; lang?: string }) => {
       const validLang = lang && hljs.getLanguage(lang) ? lang : '';
-      const highlighted = validLang
-        ? hljs.highlight(text, { language: validLang }).value
-        : hljs.highlightAuto(text).value;
+      // highlightAuto tries every language — only affordable on small blocks.
+      // Very large blocks are shown unhighlighted to keep the preview responsive.
+      const highlighted =
+        validLang && text.length < 50_000 ? hljs.highlight(text, { language: validLang }).value
+        : !validLang && text.length < 2_000 ? hljs.highlightAuto(text).value
+        : this.escapeHtml(text);
       return `<pre class="md-pre" data-lang="${validLang || ''}"><code class="hljs">${highlighted}</code></pre>`;
     };
     marked.use({ renderer, breaks: true, gfm: true });
   }
 
+  private previewCache = new Map<string, string>();
+  private previewLinks = '';
+  private lastRendered: { id: string; content: string } | null = null;
+
   renderMarkdown() {
     const tab = this.activeTab();
-    if (!tab || !this.isMdFile(tab.fileType)) return;
-    const result = marked.parse(tab.content);
-    if (typeof result === 'string') {
-      this.renderedMd.set(result);
-    } else {
-      (result as Promise<string>).then(html => this.renderedMd.set(html));
+    if (!tab || !this.showPreview()) return;
+    // Skip re-parsing when nothing changed (opening a tab triggers several renders).
+    if (this.lastRendered?.id === tab.id && this.lastRendered.content === tab.content) return;
+    this.lastRendered = { id: tab.id, content: tab.content };
+
+    // Rendered in chunks: unchanged ones are reused while typing, and the browser can skip
+    // layout for off-screen ones (see .md-body section in styles.css).
+    const tokens = marked.lexer(tab.content);
+    const links = JSON.stringify(tokens.links);
+    const reusable = links === this.previewLinks ? this.previewCache : new Map<string, string>();
+    const cache = new Map<string, string>();
+    const chunks: string[] = [];
+    for (let i = 0; i < tokens.length; i += PREVIEW_CHUNK) {
+      const chunk = tokens.slice(i, i + PREVIEW_CHUNK);
+      const source = chunk.map(t => t.raw).join('');
+      const html = reusable.get(source) ?? (marked.parser(chunk) as string);
+      cache.set(source, html);
+      chunks.push(html);
     }
+    this.previewLinks = links;
+    this.previewCache = cache;
+    this.previewChunks.set(chunks);
+  }
+
+  private escapeHtml(s: string): string {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 
   // ── Private helpers ───────────────────────────────────────────────────────
 
   private updateStats(text: string) {
-    this.charCount.set(text.replace(/\n/g, '').length);
-    this.lineCount.set((text.match(/\n/g)?.length ?? 0) + 1);
+    let newlines = 0;
+    for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) newlines++;
+    this.charCount.set(text.length - newlines);
+    this.lineCount.set(newlines + 1);
   }
 
   private countWords(text: string): number {
-    return text.trim().split(/\s+/).filter(w => w.length > 0).length;
+    let count = 0;
+    for (const words = /\S+/g; words.test(text);) count++;
+    return count;
+  }
+
+  private showNotice(text: string, error = false) {
+    clearTimeout(this.noticeTimer);
+    this.notice.set({ text, error });
+    this.noticeTimer = setTimeout(() => this.notice.set(null), error ? 8000 : 2000);
   }
 
   private scheduleSave() {
-    this.saved.set(false);
     clearTimeout(this.saveTimer);
     if (!this.settings().autosave) return; // manual save only
-    this.saveTimer = setTimeout(() => { this.saveToStorage(); this.saved.set(true); }, this.settings().autosaveDelay);
+    // Autosave serializes every tab, so back off when there is a lot of text.
+    const large = this.tabs().reduce((sum, t) => sum + t.content.length, 0) > LARGE_DOC;
+    const delay = Math.max(this.settings().autosaveDelay, large ? 3000 : 0);
+    this.saveTimer = setTimeout(() => this.saveToStorage(), delay);
   }
 
   // ── Persistence (Tauri Store) ─────────────────────────────────────────────
 
   private async saveToStorage() {
+    if (!this.sessionLoaded) return; // never overwrite a session that hasn't been read yet
+    this.flushPendingEdit();
+    clearTimeout(this.saveTimer);
     try {
-      await this.store.set('tabs', JSON.stringify(this.tabs()));
+      await this.store.set('tabs', JSON.stringify(this.tabs().map(t =>
+        t.diskPath && !t.dirty && t.content.length > SESSION_TEXT_LIMIT ? { ...t, content: null } : t
+      )));
       await this.store.set('active', this.activeTabId() ?? '');
     } catch (e) { console.error('saveToStorage error:', e); }
   }
 
+  /** Rebuild a tab from the session. Returns null if its text was left on disk and can't be read. */
+  private async restoreTab(t: any): Promise<JournalTab | null> {
+    const saved: Partial<JournalTab> = {
+      ...t,
+      createdAt: new Date(t.createdAt),
+      updatedAt: new Date(t.updatedAt),
+      fileType: t.fileType ?? 'txt',
+    };
+    if (t.content === null) {
+      try {
+        const file = await invoke<FileData>('read_file', { path: t.diskPath });
+        return this.createTab({ ...saved, ...this.fromFile(file, t.diskPath) });
+      } catch (err) {
+        this.showNotice(`Could not reopen ${t.diskPath}: ${err}`, true);
+        return null;
+      }
+    }
+    return this.createTab({
+      ...saved,
+      content: this.normalizeEol(t.content ?? ''),
+      // Sessions from older versions didn't track this; assume unsaved so closing asks first
+      dirty: t.dirty ?? true,
+      eol: t.eol ?? (t.content?.includes('\r\n') ? '\r\n' : '\n'),
+    });
+  }
+
   private async loadFromStorage() {
+    const raw = await this.store.get<string>('tabs');
     try {
-      const raw = await this.store.get<string>('tabs');
       if (raw) {
-        const parsed = JSON.parse(raw).map((t: any) => ({
-          ...t,
-          createdAt: new Date(t.createdAt),
-          updatedAt: new Date(t.updatedAt),
-          fileType: t.fileType ?? 'txt',
-          diskPath: t.diskPath ?? null,
-          fontSize: t.fontSize ?? 14,
-        }));
+        const restored = await Promise.all(JSON.parse(raw).map((t: any) => this.restoreTab(t)));
+        const parsed = restored.filter((t): t is JournalTab => t !== null);
         this.tabs.set(parsed);
 
         const activeId = await this.store.get<string>('active');
-        const targetId = (activeId && parsed.find((t: JournalTab) => t.id === activeId))
-          ? activeId
-          : parsed[0]?.id ?? null;
-
-        if (targetId) {
-          if (this.viewReady) {
-            // View already mounted — safe to call setActive directly.
-            setTimeout(() => this.setActive(targetId), 0);
-          } else {
-            // View not yet mounted — store id and let ngAfterViewInit pick it up.
-            this.pendingActiveId = targetId;
-            // Still set the signal so the template renders the correct tab shell.
-            this.activeTabId.set(targetId);
-          }
-        }
+        const target = parsed.find(t => t.id === activeId) ?? parsed[0];
+        if (target) this.setActive(target.id);
       }
-    } catch (e) { console.error('loadFromStorage error:', e); }
+    } catch (e) {
+      console.error('loadFromStorage error:', e);
+      await this.store.set('tabs-backup', raw); // keep the unreadable session instead of overwriting it
+    }
+    this.sessionLoaded = true;
   }
 
   // ── Find & Replace ────────────────────────────────────────────────────────
 
   openFindReplace(focusReplace = false) {
+    if (!this.activeTab()) return;
+    if (!this.showEditor()) this.setEditorMode('split');
     this.findReplaceOpen.set(true);
-    // Pre-fill find with current selection if any
-    const sel = window.getSelection()?.toString().trim();
-    if (sel) this.findQuery.set(sel);
-    setTimeout(() => {
-      const el = this.el.nativeElement.querySelector(
-        focusReplace ? '.fr-replace-input' : '.fr-find-input'
-      ) as HTMLInputElement;
-      el?.focus();
-      el?.select();
-      if (this.findQuery()) this.runFind();
-    }, 50);
+    this.afterRender(() => {
+      // Pre-fill with the current selection, unless it spans lines
+      const selected = this.editor()?.selectedText() ?? '';
+      if (selected && !selected.includes('\n')) this.findQuery.set(selected);
+      const input: HTMLInputElement | null = this.el.nativeElement.querySelector(
+        focusReplace ? '.replace-input' : '.find-input'
+      );
+      if (input && !focusReplace) input.value = this.findQuery();
+      input?.focus();
+      input?.select();
+      this.runFind();
+    });
   }
 
   closeFindReplace() {
+    if (!this.findReplaceOpen()) return;
     this.findReplaceOpen.set(false);
-    this.findMatches.set([]);
-    this.findCurrentIndex.set(0);
-    this.clearHighlights();
-    this.getEditorEl()?.focus();
+    this.editor()?.highlight(null);
+    this.editor()?.focus();
   }
 
   onFindQueryChange(val: string) {
@@ -868,162 +735,81 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
     this.runFind();
   }
 
-  runFind() {
+  private findRegex(): RegExp | null {
     const query = this.findQuery();
-    const editor = this.getEditorEl();
-    if (!editor || !query) {
-      this.findMatches.set([]);
-      this.findCurrentIndex.set(0);
-      this.clearHighlights();
-      return;
-    }
-
-    const text = editor.innerText;
-    const matches: { start: number; end: number }[] = [];
-    const flags = this.findMatchCase() ? 'g' : 'gi';
+    if (!query) return null;
     let pattern = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (this.findWholeWord()) pattern = `\\b${pattern}\\b`;
-
+    // Lookarounds rather than \b, so queries that start or end with punctuation still match
+    if (this.findWholeWord()) pattern = `(?<![\\p{L}\\p{N}_])${pattern}(?![\\p{L}\\p{N}_])`;
     try {
-      const regex = new RegExp(pattern, flags);
-      let m: RegExpExecArray | null;
-      while ((m = regex.exec(text)) !== null) {
-        matches.push({ start: m.index, end: m.index + m[0].length });
-        if (matches.length > 5000) break; // safety cap
-      }
-    } catch { /* invalid regex */ }
-
-    this.findMatches.set(matches);
-    this.findCurrentIndex.set(matches.length > 0 ? 0 : -1);
-    this.highlightMatches(matches, 0);
+      return new RegExp(pattern, this.findMatchCase() ? 'gu' : 'giu');
+    } catch { return null; }
   }
 
-  findNext() {
-    const matches = this.findMatches();
-    if (!matches.length) return;
-    const next = (this.findCurrentIndex() + 1) % matches.length;
-    this.findCurrentIndex.set(next);
-    this.highlightMatches(matches, next);
-    this.scrollToMatch(next);
+  private matches(): TextRange[] {
+    const regex = this.findRegex();
+    const text = this.editor()?.text();
+    if (!regex || !text) return [];
+    return Array.from(text.matchAll(regex), m => ({ from: m.index, to: m.index + m[0].length }));
   }
 
-  findPrev() {
-    const matches = this.findMatches();
-    if (!matches.length) return;
-    const prev = (this.findCurrentIndex() - 1 + matches.length) % matches.length;
-    this.findCurrentIndex.set(prev);
-    this.highlightMatches(matches, prev);
-    this.scrollToMatch(prev);
+  /** Highlight all matches and jump to the first one at or after the cursor. */
+  runFind() {
+    this.editor()?.highlight(this.findRegex());
+    this.stepFind(1, true);
+  }
+
+  findNext() { this.stepFind(1); }
+  findPrev() { this.stepFind(-1); }
+
+  private stepFind(direction: 1 | -1, includeCurrent = false) {
+    const editor = this.editor();
+    if (!editor || !this.findReplaceOpen()) return;
+    const matches = this.matches();
+    this.findCount.set(matches.length);
+    if (!matches.length) { this.findCurrentIndex.set(-1); return; }
+
+    const sel = editor.selection();
+    let index: number;
+    if (direction === 1) {
+      const start = includeCurrent ? sel.from : sel.to;
+      index = matches.findIndex(m => m.from >= start);
+      if (index < 0) index = 0;
+    } else {
+      const after = matches.findIndex(m => m.to > sel.from);
+      index = (after < 0 ? matches.length : after) - 1;
+      if (index < 0) index = matches.length - 1;
+    }
+    this.findCurrentIndex.set(index);
+    editor.reveal(matches[index]);
+  }
+
+  /** Update the counter after an edit without moving the cursor. */
+  private refreshFindCount() {
+    const matches = this.matches();
+    const sel = this.editor()?.selection();
+    this.findCount.set(matches.length);
+    this.findCurrentIndex.set(matches.findIndex(m => m.from === sel?.from && m.to === sel?.to));
   }
 
   replaceOne() {
-    const matches = this.findMatches();
-    const idx = this.findCurrentIndex();
-    if (!matches.length || idx < 0) return;
-
-    const tab = this.activeTab();
-    if (!tab) return;
-
-    const content = tab.content;
-    const match = matches[idx];
-    const newContent =
-      content.slice(0, match.start) +
-      this.replaceQuery() +
-      content.slice(match.end);
-
-    this.updateTabContent(newContent);
-    // Re-run find after replacement to refresh match positions
-    setTimeout(() => this.runFind(), 0);
+    const editor = this.editor();
+    if (!editor) return;
+    const sel = editor.selection();
+    // Only replace when a match is selected; otherwise just move to the next one
+    if (this.matches().some(m => m.from === sel.from && m.to === sel.to)) {
+      editor.insertAt(sel, this.replaceQuery());
+    }
+    this.findNext();
   }
 
   replaceAll() {
-    const query = this.findQuery();
-    const tab = this.activeTab();
-    if (!query || !tab) return;
-
-    const flags = this.findMatchCase() ? 'g' : 'gi';
-    let pattern = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (this.findWholeWord()) pattern = `\\b${pattern}\\b`;
-
-    try {
-      const regex = new RegExp(pattern, flags);
-      const newContent = tab.content.replace(regex, this.replaceQuery());
-      this.updateTabContent(newContent);
-    } catch { /* invalid regex */ }
-
-    setTimeout(() => this.runFind(), 0);
-  }
-
-  private updateTabContent(newContent: string) {
-    const id = this.activeTabId();
-    if (!id) return;
-    this.tabs.update(tabs => tabs.map(t =>
-      t.id === id
-        ? { ...t, content: newContent, wordCount: this.countWords(newContent), updatedAt: new Date() }
-        : t
-    ));
-    // Sync editor DOM
-    const editor = this.getEditorEl();
-    if (editor) {
-      editor.innerText = newContent;
-      this.updateStats(newContent);
-    }
-    this.scheduleSave();
-    if (this.isMdFile(this.activeTab()?.fileType ?? '') && this.editorMode() !== 'edit') {
-      this.renderMarkdown();
-    }
-  }
-
-  private highlightMatches(matches: { start: number; end: number }[], currentIdx: number) {
-    const editor = this.getEditorEl();
-    if (!editor) return;
-
-    this.clearHighlights();
+    const insert = this.replaceQuery();
+    const matches = this.matches();
     if (!matches.length) return;
-
-    const text = editor.innerText;
-    const frag = document.createDocumentFragment();
-    let cursor = 0;
-
-    matches.forEach((m, i) => {
-      // Text before match
-      if (m.start > cursor) {
-        frag.appendChild(document.createTextNode(text.slice(cursor, m.start)));
-      }
-      const span = document.createElement('mark');
-      span.className = i === currentIdx ? 'fr-match fr-match-current' : 'fr-match';
-      span.textContent = text.slice(m.start, m.end);
-      frag.appendChild(span);
-      cursor = m.end;
-    });
-
-    // Remaining text
-    if (cursor < text.length) {
-      frag.appendChild(document.createTextNode(text.slice(cursor)));
-    }
-
-    editor.innerHTML = '';
-    editor.appendChild(frag);
-  }
-
-  private scrollToMatch(idx: number) {
-    const marks = this.el.nativeElement.querySelectorAll('.fr-match');
-    const el = marks[idx] as HTMLElement;
-    el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  }
-
-  private clearHighlights() {
-    const editor = this.getEditorEl();
-    if (!editor) return;
-    const marks = editor.querySelectorAll('mark.fr-match');
-    if (!marks.length) return;
-    // Flatten marks back to plain text without disturbing other content
-    marks.forEach(mark => {
-      const text = document.createTextNode(mark.textContent || '');
-      mark.replaceWith(text);
-    });
-    // Normalize merges adjacent text nodes
-    editor.normalize();
+    this.editor()?.replace(matches.map(m => ({ ...m, insert })));
+    this.flushPendingEdit();
+    this.showNotice(`Replaced ${matches.length} ${matches.length === 1 ? 'match' : 'matches'}`);
   }
 
   // ── Settings ──────────────────────────────────────────────────────────────
@@ -1035,22 +821,17 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
     this.settings.set(s);
     this.saveSettings(s);
     this.applySettings(s);
+    const id = this.activeTabId();
+    if (id && s.fontSize !== this.fontSize()) {
+      this.tabs.update(tabs => tabs.map(t => t.id === id ? { ...t, fontSize: s.fontSize } : t));
+      this.scheduleSave();
+    }
   }
 
   private applySettings(s: AppSettings) {
-    // Apply font size to active tab
-    const id = this.activeTabId();
-    if (id) {
-      this.fontSize.set(s.fontSize);
-      this.tabs.update(tabs => tabs.map(t => t.id === id ? { ...t, fontSize: s.fontSize } : t));
-      const editor = this.getEditorEl();
-      if (editor) editor.style.fontSize = `${s.fontSize}px`;
-    }
-    // Apply font color globally
     this.activeColor.set(s.fontColor);
-
-    const alpha = (s.transprency ?? 100) / 100;
-    document.body.style.background = `rgba(2, 0, 2, ${alpha})`;
+    // The stored key is named "transprency", but it has always been applied as opacity.
+    document.body.style.background = `rgba(17, 16, 22, ${s.transprency / 100})`;
   }
 
   private async saveSettings(s: AppSettings) {
@@ -1062,15 +843,9 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
   private async loadSettings() {
     try {
       const raw = await this.store.get<string>('settings');
-      if (raw) {
-        const s: AppSettings = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
-        this.settings.set(s);
-        this.activeColor.set(s.fontColor);
-        this.fontSize.set(s.fontSize);
-        const alpha = (s.transprency ?? 100) / 100;
-        document.body.style.background = `rgba(2, 0, 2, ${alpha})`;
-      }
+      if (raw) this.settings.set({ ...DEFAULT_SETTINGS, ...JSON.parse(raw) });
     } catch (e) { console.error('loadSettings error:', e); }
+    this.applySettings(this.settings());
   }
 
   // ── Date helpers ──────────────────────────────────────────────────────────
@@ -1085,9 +860,5 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
     if (hours < 24) return `${hours}h ago`;
     if (days < 7) return `${days}d ago`;
     return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-  }
-
-  formatFullDate(date: Date): string {
-    return date.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
   }
 }

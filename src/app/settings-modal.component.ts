@@ -18,7 +18,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   fontColor: 'rgba(255,255,255,0.92)',
   autosave: true,
   autosaveDelay: 800,
-  transprency: 0
+  transprency: 95, // applied as background opacity, in percent
 };
 
 @Component({
@@ -30,7 +30,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
     <div class="settings-backdrop" (click)="onBackdropClick($event)">
       <!-- Modal -->
       <div class="settings-modal" (click)="$event.stopPropagation()">
-        <div class="modal-noise"></div>
 
         <!-- Header -->
         <div class="modal-header">
@@ -203,16 +202,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
                   <line x1="9" y1="20" x2="15" y2="20"/>
                   <line x1="12" y1="4" x2="12" y2="20"/>
                 </svg>
-                Transparency
+                Background opacity
               </div>
               <span class="setting-value-badge">{{ draft().transprency }}%</span>
             </div>
             <div class="font-size-control">
-              <!-- <button class="fs-btn" (click)="adjustFontSize(-1)" [disabled]="draft().fontSize <= 10">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-                  <line x1="5" y1="12" x2="19" y2="12"/>
-                </svg>
-              </button> -->
               <div class="fs-slider-wrap">
                 <input
                   type="range"
@@ -224,18 +218,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
                 />
                 <div class="fs-track-fill" [style.width.%]="((draft().transprency) / 100) * 100"></div>
               </div>
-              <!-- <button class="fs-btn" (click)="adjustFontSize(1)" [disabled]="draft().fontSize >= 48">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-                  <line x1="12" y1="5" x2="12" y2="19"/>
-                  <line x1="5" y1="12" x2="19" y2="12"/>
-                </svg>
-              </button> -->
             </div>
 
           </div>
 
-          <div class="setting-divider"></div>
-
+          <p class="about">XEditor v1.0.0 · © 2026 Tareq Hossain</p>
         </div>
 
         <!-- Footer -->
@@ -268,7 +255,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
       inset: 0;
       z-index: 9998;
       background: rgba(0, 0, 0, 0.55);
-      backdrop-filter: blur(6px);
       display: flex;
       align-items: center;
       justify-content: center;
@@ -287,9 +273,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
       max-height: calc(100vh - 80px);
       display: flex;
       flex-direction: column;
-      background: rgba(12, 8, 28, 0.82);
-      backdrop-filter: blur(64px) saturate(200%) brightness(1.1);
-      -webkit-backdrop-filter: blur(64px) saturate(200%) brightness(1.1);
+      background: var(--surface-raised);
       border: 1px solid rgba(255,255,255,0.12);
       border-top-color: rgba(255,255,255,0.22);
       border-radius: 18px;
@@ -301,17 +285,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
       overflow: hidden;
     }
     @keyframes modalIn {
-      from { opacity: 0; transform: translateY(16px) scale(0.97); filter: blur(4px); }
-      to   { opacity: 1; transform: translateY(0)   scale(1);    filter: blur(0); }
-    }
-
-    .modal-noise {
-      position: absolute;
-      inset: 0;
-      border-radius: inherit;
-      pointer-events: none;
-      opacity: 0.25;
-      background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.75' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E");
+      from { opacity: 0; transform: translateY(16px) scale(0.97); }
+      to   { opacity: 1; transform: translateY(0)   scale(1);    }
     }
 
     /* ── Header ── */
@@ -347,7 +322,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
       color: #c084fc;
     }
     .modal-title {
-      font-family: 'Roboto', sans-serif;
+      font-family: var(--font-ui);
       font-size: 16px;
       font-weight: 700;
       color: rgba(255,255,255,0.92);
@@ -358,7 +333,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
       font-size: 11px;
       color: rgba(255,255,255,0.35);
       margin: 2px 0 0;
-      font-family: 'JetBrains Mono', monospace;
+      font-family: var(--font-mono);
     }
     .modal-close {
       width: 28px;
@@ -419,7 +394,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
       font-size: 13px;
       font-weight: 700;
       color: rgba(255,255,255,0.78);
-      font-family: 'Roboto', sans-serif;
+      font-family: var(--font-ui);
     }
     .setting-label svg {
       width: 14px;
@@ -428,7 +403,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
       flex-shrink: 0;
     }
     .setting-value-badge {
-      font-family: 'JetBrains Mono', monospace;
+      font-family: var(--font-mono);
       font-size: 11px;
       font-weight: 600;
       padding: 2px 8px;
@@ -516,7 +491,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
       background: rgba(255,255,255,0.03);
       border: 1px solid rgba(255,255,255,0.07);
       border-radius: 10px;
-      font-family: 'Roboto', sans-serif;
+      font-family: var(--font-ui);
       line-height: 1.6;
       transition: font-size 0.15s, color 0.2s;
       white-space: nowrap;
@@ -573,7 +548,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
       border: 1px solid rgba(255,255,255,0.1);
       border-radius: 8px;
       padding: 6px 10px;
-      font-family: 'JetBrains Mono', monospace;
+      font-family: var(--font-mono);
       font-size: 11px;
       color: rgba(255,255,255,0.7);
       outline: none;
@@ -620,13 +595,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
     .setting-hint {
       font-size: 11px;
       color: rgba(255,255,255,0.35);
-      font-family: 'JetBrains Mono', monospace;
+      font-family: var(--font-mono);
       margin: 0 0 12px;
       line-height: 1.6;
     }
     .setting-hint strong { color: rgba(192,132,252,0.8); }
     kbd {
-      font-family: 'JetBrains Mono', monospace;
+      font-family: var(--font-mono);
       font-size: 10px;
       padding: 1px 5px;
       background: rgba(255,255,255,0.08);
@@ -642,7 +617,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     }
     .delay-label {
       font-size: 11px;
-      font-family: 'JetBrains Mono', monospace;
+      font-family: var(--font-mono);
       color: rgba(255,255,255,0.35);
       flex-shrink: 0;
     }
@@ -653,7 +628,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     .delay-btn {
       padding: 4px 10px;
       border-radius: 6px;
-      font-family: 'JetBrains Mono', monospace;
+      font-family: var(--font-mono);
       font-size: 11px;
       font-weight: 600;
       background: rgba(255,255,255,0.05);
@@ -671,6 +646,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
       border-color: rgba(192,132,252,0.3);
       color: #c084fc;
     }
+
+    .about { padding: 0 20px 14px; font-size: 11px; color: var(--text-muted); }
 
     /* ── Footer ── */
     .modal-footer {
@@ -693,7 +670,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
       background: transparent;
       border: 1px solid rgba(255,255,255,0.1);
       border-radius: 8px;
-      font-family: 'Roboto', sans-serif;
+      font-family: var(--font-ui);
       font-size: 11px;
       font-weight: 600;
       color: rgba(255,255,255,0.35);
@@ -712,7 +689,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
       background: rgba(255,255,255,0.05);
       border: 1px solid rgba(255,255,255,0.1);
       border-radius: 8px;
-      font-family: 'Roboto', sans-serif;
+      font-family: var(--font-ui);
       font-size: 12px;
       font-weight: 600;
       color: rgba(255,255,255,0.45);
@@ -732,7 +709,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
       background: linear-gradient(135deg, rgba(129,140,248,0.35), rgba(192,132,252,0.3));
       border: 1px solid rgba(192,132,252,0.4);
       border-radius: 8px;
-      font-family: 'Roboto', sans-serif;
+      font-family: var(--font-ui);
       font-size: 12px;
       font-weight: 700;
       color: #e9d5ff;

@@ -1,19 +1,10 @@
-import { Component, OnInit, OnDestroy, signal, output, HostListener, inject } from '@angular/core';
-import { CommonModule } from '@angular/common';
-import { Router } from '@angular/router';
-import { LogicalSize } from '@tauri-apps/api/dpi';
+import { Component, OnInit, OnDestroy, signal, output } from '@angular/core';
 
 @Component({
     selector: 'app-titlebar',
     standalone: true,
-    imports: [CommonModule],
     template: `
     <div class="titlebar" data-tauri-drag-region>
-
-      <!-- Noise grain -->
-      <div class="titlebar-noise" data-tauri-drag-region></div>
-      <!-- Bottom shimmer -->
-      <div class="titlebar-shimmer"></div>
 
       <!-- ── Left: Logo + App name ── -->
       <div class="titlebar-left" data-tauri-drag-region>
@@ -24,7 +15,7 @@ import { LogicalSize } from '@tauri-apps/api/dpi';
       </div>
 
       <!-- ── Center: live clock + date ── -->
-      <div class="titlebar-center" data-tauri-drag-region *ngIf="router.url !== '/login'">
+      <div class="titlebar-center" data-tauri-drag-region>
         <div class="clock-wrap" data-tauri-drag-region>
           <span class="clock-time">{{ currentTime() }}</span>
           <span class="clock-sep" data-tauri-drag-region>·</span>
@@ -39,9 +30,7 @@ import { LogicalSize } from '@tauri-apps/api/dpi';
         <button
           class="ctrl-btn settings-btn"
           (click)="openSettings.emit()"
-          title="Settings"
-          *ngIf="router.url !== '/login'"
-        >
+          title="Settings">
 <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M10.546 2.438a1.957 1.957 0 0 0 2.908 0L14.4 1.4a1.959 1.959 0 0 1 3.41 1.413l-.071 1.4a1.96 1.96 0 0 0 2.051 2.054l1.4-.071a1.96 1.96 0 0 1 1.41 3.41l-1.042.94a1.96 1.96 0 0 0 0 2.909l1.042.94a1.96 1.96 0 0 1-1.413 3.41l-1.4-.071a1.96 1.96 0 0 0-2.056 2.056l.071 1.4A1.96 1.96 0 0 1 14.4 22.6l-.941-1.041a1.96 1.96 0 0 0-2.908 0L9.606 22.6A1.96 1.96 0 0 1 6.2 21.192l.072-1.4a1.96 1.96 0 0 0-2.056-2.056l-1.4.071A1.957 1.957 0 0 1 1.4 14.4l1.041-.94a1.96 1.96 0 0 0 0-2.909L1.4 9.606A1.958 1.958 0 0 1 2.809 6.2l1.4.071a1.96 1.96 0 0 0 2.058-2.06L6.2 2.81A1.959 1.959 0 0 1 9.606 1.4z"/><path d="M7.5 12.001a4.5 4.5 0 1 0 9 0a4.5 4.5 0 0 0-9 0"/></g></svg>
         </button>
 
@@ -53,7 +42,7 @@ import { LogicalSize } from '@tauri-apps/api/dpi';
           <button class="ctrl-btn minimize" (click)="minimize()" title="Minimize">
             <svg viewBox="0 0 24 24" fill="none"><line x1="5" y1="12" x2="19" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
           </button>
-          <button class="ctrl-btn maximize" (click)="toggleMaximize()" [title]="isMaximized() ? 'Restore' : 'Maximize'" *ngIf="router.url !== '/login'">
+          <button class="ctrl-btn maximize" (click)="toggleMaximize()" [title]="isMaximized() ? 'Restore' : 'Maximize'">
             @if (isMaximized()) {
               <svg viewBox="0 0 24 24" fill="none">
                 <rect x="3" y="7" width="11" height="11" rx="1.5" stroke="currentColor" stroke-width="1.75"/>
@@ -76,40 +65,20 @@ import { LogicalSize } from '@tauri-apps/api/dpi';
     styles: [`
     :host {
       display: block;
-      position: fixed;
-      top: 0; left: 0; right: 0;
-      z-index: 9999;
+      flex-shrink: 0;
     }
 
     .titlebar {
-      height: 42px;
+      height: 38px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       padding: 0 4px 0 14px;
       position: relative;
       overflow: visible;
-      background: rgba(255, 255, 255, 0.06);
-      backdrop-filter: blur(48px) saturate(180%) brightness(1.08);
-      -webkit-backdrop-filter: blur(48px) saturate(180%) brightness(1.08);
-      border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+      border-bottom: 1px solid var(--border);
       user-select: none;
       -webkit-user-select: none;
-    }
-
-    .titlebar-noise {
-      position: absolute;
-      inset: 0;
-      pointer-events: none;
-      opacity: 0.3;
-      background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.75' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E");
-    }
-    .titlebar-shimmer {
-      position: absolute;
-      bottom: 0; left: 0; right: 0;
-      height: 1px;
-      pointer-events: none;
-      background: linear-gradient(90deg, transparent 0%, rgba(192,132,252,0.3) 30%, rgba(129,140,248,0.3) 70%, transparent 100%);
     }
 
     .titlebar-left {
@@ -129,7 +98,6 @@ import { LogicalSize } from '@tauri-apps/api/dpi';
       height: 22px;
       background: rgba(255, 255, 255, 0.15);
       border-radius: 6px;
-      backdrop-filter: blur(4px);
       flex-shrink: 0;
     }
     .titlebar-logo img {
@@ -138,7 +106,7 @@ import { LogicalSize } from '@tauri-apps/api/dpi';
       object-fit: contain;
     }
     .app-name {
-      font-family: 'SF Pro Display', -apple-system, 'Segoe UI', sans-serif;
+      font-family: var(--font-ui);
       font-size: 13px;
       font-weight: 600;
       color: rgba(255, 255, 255, 0.92);
@@ -158,20 +126,15 @@ import { LogicalSize } from '@tauri-apps/api/dpi';
       pointer-events: none;
     }
     .clock-time {
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 12px;
-      font-weight: 500;
-      color: rgba(255, 255, 255, 0.75);
-      letter-spacing: 0.5px;
-      min-width: 58px;
-      text-align: right;
+      font-size: 11px;
+      color: var(--text-muted);
     }
     .clock-sep { font-size: 10px; color: rgba(255, 255, 255, 0.2); }
     .clock-date {
-      font-family: 'Syne', sans-serif;
+      font-family: var(--font-ui);
       font-size: 11px;
       font-weight: 500;
-      color: rgba(255, 255, 255, 0.35);
+      color: var(--text-muted);
       letter-spacing: 0.2px;
       white-space: nowrap;
     }
@@ -201,7 +164,7 @@ import { LogicalSize } from '@tauri-apps/api/dpi';
       border: none;
       background: transparent;
       border-radius: 8px;
-      color: rgba(255,255,255,0.40);
+      color: var(--text-muted);
       cursor: pointer;
       transition: all 0.15s ease;
     }
@@ -219,8 +182,6 @@ import { LogicalSize } from '@tauri-apps/api/dpi';
   `]
 })
 export class TitlebarComponent implements OnInit, OnDestroy {
-
-    router = inject(Router);
 
     isMaximized = signal(false);
     currentTime = signal('');
@@ -244,7 +205,7 @@ export class TitlebarComponent implements OnInit, OnDestroy {
     private tick() {
         const now = new Date();
         this.currentTime.set(now.toLocaleTimeString('en-US', {
-            hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true
+            hour: '2-digit', minute: '2-digit', hour12: true
         }));
         this.currentDate.set(now.toLocaleDateString('en-US', {
             weekday: 'short', month: 'short', day: 'numeric', year: 'numeric'
