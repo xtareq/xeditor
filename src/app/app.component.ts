@@ -37,6 +37,8 @@ interface FileData { content: string; bom: boolean; converted: boolean; }
 
 /** Documents above this length (in characters) are processed and autosaved less often. */
 const LARGE_DOC = 1_000_000;
+/** Above this length, a saved file's text is left out of the session and re-read from disk at startup. */
+const SESSION_TEXT_LIMIT = 100_000;
 /** Markdown blocks per preview chunk. */
 const PREVIEW_CHUNK = 40;
 
@@ -639,25 +641,45 @@ export class AppComponent implements OnInit, OnDestroy {
     this.flushPendingEdit();
     clearTimeout(this.saveTimer);
     try {
-      await this.store.set('tabs', JSON.stringify(this.tabs()));
+      await this.store.set('tabs', JSON.stringify(this.tabs().map(t =>
+        t.diskPath && !t.dirty && t.content.length > SESSION_TEXT_LIMIT ? { ...t, content: null } : t
+      )));
       await this.store.set('active', this.activeTabId() ?? '');
     } catch (e) { console.error('saveToStorage error:', e); }
+  }
+
+  /** Rebuild a tab from the session. Returns null if its text was left on disk and can't be read. */
+  private async restoreTab(t: any): Promise<JournalTab | null> {
+    const saved: Partial<JournalTab> = {
+      ...t,
+      createdAt: new Date(t.createdAt),
+      updatedAt: new Date(t.updatedAt),
+      fileType: t.fileType ?? 'txt',
+    };
+    if (t.content === null) {
+      try {
+        const file = await invoke<FileData>('read_file', { path: t.diskPath });
+        return this.createTab({ ...saved, ...this.fromFile(file, t.diskPath) });
+      } catch (err) {
+        this.showNotice(`Could not reopen ${t.diskPath}: ${err}`, true);
+        return null;
+      }
+    }
+    return this.createTab({
+      ...saved,
+      content: this.normalizeEol(t.content ?? ''),
+      // Sessions from older versions didn't track this; assume unsaved so closing asks first
+      dirty: t.dirty ?? true,
+      eol: t.eol ?? (t.content?.includes('\r\n') ? '\r\n' : '\n'),
+    });
   }
 
   private async loadFromStorage() {
     const raw = await this.store.get<string>('tabs');
     try {
       if (raw) {
-        const parsed: JournalTab[] = JSON.parse(raw).map((t: any) => this.createTab({
-          ...t,
-          createdAt: new Date(t.createdAt),
-          updatedAt: new Date(t.updatedAt),
-          fileType: t.fileType ?? 'txt',
-          content: this.normalizeEol(t.content ?? ''),
-          // Sessions from older versions didn't track this; assume unsaved so closing asks first
-          dirty: t.dirty ?? true,
-          eol: t.eol ?? (t.content?.includes('\r\n') ? '\r\n' : '\n'),
-        }));
+        const restored = await Promise.all(JSON.parse(raw).map((t: any) => this.restoreTab(t)));
+        const parsed = restored.filter((t): t is JournalTab => t !== null);
         this.tabs.set(parsed);
 
         const activeId = await this.store.get<string>('active');
